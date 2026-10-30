@@ -1,8 +1,51 @@
+# Secrets: API keys and the Facebook login session
 .env
-.venv/
-env/
-__pycache__/
-*.py[cod]
+.env.*
+!.env.example
 **/.facebook_chrome_profile/
 **/*cookies*.json*
-Flood-scraper/.hf_cache/
+
+# Data: everything the pipeline reads or writes
+**/data/
+Flood-backend/qdrant_data/
+*.csv
+*.tsv
+*.xlsx
+*.xls
+*.jsonl
+*.sqlite3
+*.db
+*.zip
+*.log
+*.jpg
+*.jpeg
+*.png
+*.webp
+*.gif
+
+# Results: only the two final presentation files are kept
+Flood-backend/results/*
+!Flood-backend/results/Final_presentation/
+Flood-backend/results/Final_presentation/*
+!Flood-backend/results/Final_presentation/Final_dataset.csv
+!Flood-backend/results/Final_presentation/Final_dataset_profile.xlsx
+
+# Caches and environments
+__pycache__/
+*.py[cod]
+.hf_cache/
+.cache/
+.pytest_cache/
+.mypy_cache/
+.ipynb_checkpoints/
+.venv/
+venv/
+env/
+node_modules/
+
+# Editor and system files
+~$*
+*.tmp
+.DS_Store
+Thumbs.db
+desktop.ini

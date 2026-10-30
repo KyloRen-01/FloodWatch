@@ -9,6 +9,11 @@ selenium>=4.27,<5
 anthropic>=1.17,<2
 google-genai>=1.75,<2
 
+# Gold-set rating workbooks with image thumbnails (src/scripts/build_rating_workbooks.py).
+et_xmlfile==2.0.0
+openpyxl==3.1.5
+pillow==13.0.0
+
 # Preprocessing and NER libraries, pinned to the verified Windows/Python 3.13
 # environment. Supporting dependencies are included here instead of a lock file.
 certifi==2026.10.19

@@ -1,0 +1,6 @@
+.venv/
+.env
+.hf_cache/
+qdrant_data/
+__pycache__/
+# results/ is handled by the root .gitignore, which keeps the two Final_presentation files

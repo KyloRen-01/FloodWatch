@@ -20,7 +20,7 @@ from preprocessors.format_ner_posts import FINAL_COLUMNS, FORMAT_VERSION, format
 
 INPUT = ROOT / "data/deduplicated"
 OUTPUT = ROOT / "data/ner"
-LOOKUP = ROOT / "data/lookup"
+LOOKUP = ROOT / "data/reference"
 CACHE = ROOT / ".hf_cache"
 PH = timezone(timedelta(hours=8))
 VERSION = "3"

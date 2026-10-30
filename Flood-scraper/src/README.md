@@ -93,8 +93,10 @@ on a recent-post sample.
 
 The collection flow follows the senior Facebook scraper's page, hashtag,
 search, caption-expansion, and scrolling approach. It matches places with the
-tables in `data/lookup`, which now cover Davao Region only (see Location
-evidence), plus the `PH_LOCATIONS` list. Flood-specific keywords and feed targets remain
+tables in `data/reference`, which cover Davao Region only (see Location
+evidence), plus the `PH_LOCATIONS` list. Barangay names from `refbrgy.csv`
+count only when written as names, capitalized or in capitals, because some are
+also everyday words (Gabi, Iba, Mainit). Flood-specific keywords and feed targets remain
 in `fb_scraping_config.py`; the CSV layout is unchanged. This scraper additionally checkpoints matches during scrolling so
 an interrupted run retains its collected posts.
 
@@ -121,8 +123,8 @@ images together. For each matching post it downloads the image files
 themselves, not screenshots, to `data/raw/facebook/downloaded_images`
 (`fb_<post hash>_01.jpg`, `_02.jpg`, ...) during the same browser run, and its
 raw CSV includes `image_paths`, `image_count`, and `image_status`; there is no
-second step for new runs. The download code is in
-`src/scraper/fb_image_download.py`:
+second step for new runs. The download code is the "Image download" section of
+`src/scraper/fb_flood_scraper.py`:
 
 - Photos are opened in Facebook's photo viewer, which serves the full-size,
   uncropped file. A multi-photo post is walked with "Next photo", so photos
@@ -167,6 +169,28 @@ which is archived under `data/archive/facebook_image_scraper`.
 A raw CSV changed by `--retry-images` no longer matches the checksums recorded
 by the cleaning, deduplication, and NER steps. Rebuild those outputs with each
 step's `--overwrite` option afterwards.
+
+## Scrape a list of post links (temporary)
+
+To save specific posts instead of scrolling feeds, paste their links into
+`data/new_data/links.txt`, one per line, and run:
+
+```powershell
+python src\scraper\fb_link_scraper.py
+python src\scraper\fb_link_scraper.py --login   # if Facebook needs a new manual login
+```
+
+Each link is opened in turn, and its post is checked and saved the way
+`fb_flood_scraper.py` does it: it is kept only when its caption has one of the
+`KEYWORDS` in `fb_scraping_config.py` and names a place from `data/reference`
+or `PH_LOCATIONS`, and it is saved with the same columns and image downloads.
+Dates are not checked and NER is not run; NER reads dates and places from the
+caption later. Rows go to `data/new_data/fb_raw_floodData_<time>.csv`, saved
+after every post, and images to `data/new_data/downloaded_images`. The terminal
+shows one line per link: saved, skipped (and why), or not saved. A rerun skips
+links already saved there and opens the others again; a link to a post already
+saved through another link is skipped. Five failed links in a row stop the
+run. The main scraper's checkpoint is not used.
 
 ## Output files
 
@@ -306,7 +330,7 @@ Comparison is intentionally conservative:
   location/time evidence does not conflict.
 - Otherwise, nonempty location and explicit time evidence must agree. Locations
   come from optional location fields and exact city/province mentions using
-  `data/lookup/refcitymun.csv` and `refprovince.csv` (with a small fallback list).
+  `data/reference/refcitymun.csv` and `refprovince.csv` (with a small fallback list).
   These are place mentions, not model-extracted or verified event locations.
 - Time evidence uses an ISO event/publication timestamp, or a caption containing
   both a full date (including year) and a clock time. Naive structured times are
@@ -554,7 +578,7 @@ valid JSON, and `location_candidates` retains ambiguous/unmatched evidence.
 `location` is the readable matched-place summary. Source/status/review columns
 distinguish model detections from lookup helpers and unresolved cases.
 
-The extractor reads **this project's** `data/lookup/refregion.csv`,
+The extractor reads **this project's** `data/reference/refregion.csv`,
 `refprovince.csv`, `refcitymun.csv`, and `refbrgy.csv`. Since 2026-10-23 they
 cover Davao Region (Region XI) only: 1 region, 5 provinces, 49 cities and
 municipalities, and 1,162 barangays, filtered from the senior's tables. The
@@ -584,6 +608,22 @@ it names another Davao place (the word "Davao" included), writes
 "Davao". Otherwise the mention has status `needs_davao_context`, and a post
 with nothing else has that status and is dropped. The `ALIASES` above are
 deliberate Davao readings and are not treated as shared.
+
+Since 2026-10-27 the stage also applies caption rules (`missed_places` in
+`extract_location.py`). The model finds a barangay only when it tags it as a
+place, and the reference helper scans for region, province and
+city/municipality names only, so the caption is also scanned for every
+province, city/municipality and barangay name in the reference tables. A name
+is added only when the post shows it means that place: a barangay must lie in a
+town the post names (or, when it names none, mention Davao and have no
+namesake elsewhere in the region); one-word or shared names need "barangay"
+before them or another place name next to them, because many are everyday
+words ("ang ilang residente"); Davao City district names need "barangay" before
+or "proper" after; and names inside a road, feature or building name ("roxas
+avenue", "tugbok district") or after "sitio"/"purok" are skipped. Added places
+have source `caption_rules` in `location_raw`, and the names held back stay in
+`location_candidates` with the reason. The rules are part of the location
+recipe, so outputs made before them read as stale.
 
 ### Individual stages, checkpoints, and limitations
 
@@ -735,6 +775,83 @@ settings only shape the script's output, so editing them keeps the cache.
 Saved outputs record a hash of both (`OUTPUT_VERSION`), so after such an edit
 they need `--overwrite`, which rebuilds them from cached answers. Bump
 `VERSION` after changing the other rules in the code or the output files. Images are sent to Anthropic; captions are not.
+
+## Gold sample for human rating
+
+`src/scripts/sample_gold_posts.py` draws the posts that human raters verify for
+the gold dataset from the final classified posts in `data/image_classified`.
+
+```powershell
+python src\scripts\sample_gold_posts.py --size 100 --caption-datetime --flood-image
+python src\scripts\sample_gold_posts.py                       # 200 posts, no filters
+```
+
+It reads every classified CSV in scrape order and skips posts without a
+datetime or location. `--caption-datetime` keeps posts whose datetime NER read
+from the caption rather than the scrape-time fallback (`event_time_source` in
+the NER details files), and `--flood-image` keeps posts with at least one image
+whose `is_valid_flood_evidence` and `flood_presence` are both true. It draws the
+posts with `random.Random(seed).sample` (default seed 20261025) and writes them
+in the drawn order to `data/gold/gold_sample_<size>[_caption_datetime][_flood_image].csv`
+with neutral IDs, P001 onward. Each row keeps the classified columns plus
+`source_file`, `source_row` (1 is the file's first post), and `image_count`. The
+metadata file records the seed, the filters, the SHA-256 of every input file,
+and the eligible posts left out, which can serve as pilot posts. The same seed,
+filters, and inputs always give the same sample. An existing sample is never
+replaced, because raters may already be using it; `--overwrite` draws again.
+
+`src/scripts/build_rating_workbooks.py` turns that sample into the files the three
+raters fill in separately:
+
+```powershell
+python src\scripts\build_rating_workbooks.py   # data\gold\gold_sample_100_caption_datetime_flood_image.csv
+python src\scripts\build_rating_workbooks.py --sample <another sample CSV>
+```
+
+It writes `data/gold/rating_package_<sample name>/` and the same folder as a
+`.zip`: `rating_sheet_<posts>_rater_1.xlsx` to `_rater_3.xlsx`, one per rater so
+all three can rate at the same time, `results_sheet_<posts>.xlsx`, an `images`
+folder with every rated image renamed to its post ID and its number in the post
+(`P001_3.jpg`), a README with the sample's SHA-256, and a copy of the rubric.
+Every rating is 1 when the pipeline is correct and 0 when it is not.
+
+- Rater sheets: Instructions with the rules and examples, and one Rating sheet
+  with posts and images together. It has one row per image whose
+  `is_valid_flood_evidence` and `flood_presence` are both true, with a
+  thumbnail and a link to the full image, and every pipeline value is followed
+  by its rater column: Post ID | Post | Datetime | Datetime rater | Location |
+  Location rater | Image | Picture | Flood presence | rater | Visual severity |
+  rater | Infrastructure accessibility | rater | Visual description | rater |
+  Post visual severity | rater. The post columns and `post_visual_severity`
+  span all of the post's image rows, so they are rated once per post. Rater
+  columns are in the rater's color (1 yellow, 2 green, 3 blue).
+- Results sheet: tabs Rater 1 to Rater 3 with the same layout. Each returned
+  Rating sheet is copied whole (select all, Ctrl+C) and pasted at cell A1 of its
+  rater's tab. Its Krippendorff sheet shows, per field, the units rated by two
+  or more raters, percent agreement, nominal Krippendorff's alpha on the 1/0
+  ratings, a reading against Krippendorff's thresholds, and each rater's
+  progress, and checks that each tab holds its rater's sheet with the rows in
+  order. Formulas on a hidden Calc sheet compute it when the file is opened.
+
+Keep the `images` folder next to the workbooks so the links work. An existing
+package is never replaced without `--overwrite`. Needs `openpyxl` and `pillow`.
+
+`src/scripts/add_missed_locations.py` applies the location stage's caption rules
+to a finished dataset made by an NER run from before 2026-10-27 (any CSV with
+`text_content` and `location` columns):
+
+```powershell
+python src\scripts\add_missed_locations.py --input <dataset CSV>               # writes data\GOLD_DATA\<same file name>
+python src\scripts\add_missed_locations.py --input <dataset CSV> --overwrite   # replace an earlier output
+```
+
+It appends the places the rules find (see the NER section) to each post's
+location, in NER's format (`Ma-a (barangay)`). Existing entries are never
+changed and no post is dropped, so posts about places outside Davao keep their
+location. `data/GOLD_DATA/_metadata/<name>_location_details.csv`
+lists, per post, the places added with the words they came from, and every
+name held back with the reason. The input is never modified, and an existing
+output is replaced only with `--overwrite`.
 
 ## Configuration
 

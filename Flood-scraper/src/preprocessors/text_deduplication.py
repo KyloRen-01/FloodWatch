@@ -29,7 +29,7 @@ except ImportError:  # Direct script invocation.
 
 INPUT_DIR = BASE_DIR / "data/cleaned"
 OUTPUT_DIR = BASE_DIR / "data/deduplicated"
-LOOKUP_DIR = BASE_DIR / "data/lookup"
+LOOKUP_DIR = BASE_DIR / "data/reference"
 VERSION = "1"
 PREFIX_LEN, PREFIX_THRESHOLD, FULL_THRESHOLD = 300, 97, 90
 NAME = re.compile(r"fb_cleaned_floodData_(\d{2}-\d{2}-\d{4}_\d{6})(_\d+)?\.csv\Z")

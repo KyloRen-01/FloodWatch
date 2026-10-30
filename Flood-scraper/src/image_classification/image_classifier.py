@@ -533,9 +533,9 @@ def classify_files(input_dir=cfg.INPUT_DIR, output_dir=cfg.OUTPUT_DIR, *, cache_
     project = Path(project_dir).resolve()
     input_dir, output_dir = Path(input_dir).resolve(), Path(output_dir).resolve()
     for protected in [input_dir, project / "src", *(project / "data" / name for name in
-                      ["raw", "cleaned", "deduplicated", "ner", "lookup"])]:
+                      ["raw", "cleaned", "deduplicated", "ner", "reference"])]:
         if output_dir == protected or output_dir.is_relative_to(protected) or protected.is_relative_to(output_dir):
-            raise ValueError("Classified output must be separate from source code, source data, NER, and lookup directories.")
+            raise ValueError("Classified output must be separate from source code, source data, NER, and reference directories.")
     sources = discover(input_dir)
     claude = claude or Claude()
     manifest = output_dir / "_metadata/manifest.csv"

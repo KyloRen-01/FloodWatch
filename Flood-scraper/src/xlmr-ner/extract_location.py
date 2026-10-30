@@ -1,17 +1,25 @@
 #!/usr/bin/env python3
-"""XLM-RoBERTa location extraction and normalization using data/lookup CSVs.
+"""XLM-RoBERTa location extraction and normalization using data/reference CSVs.
 
-The lookup tables cover Davao Region only. As in the senior project's
+The reference tables cover Davao Region only. As in the senior project's
 extract_location.py (drop_empty=True), posts without a matched location are
 dropped from the stage output; their evidence is kept in
 _metadata/<output>_dropped.csv. Reference files are not verified event places.
 A Davao name that also names a place elsewhere (SHARED_NAMES, e.g. Barangay
 Pampanga or Barangay Luzon) counts only when the post shows it is about Davao.
+
+Since 2026-10-27 the stage also applies the caption rules (missed_places): the
+model finds a barangay only when it tags it as a place, and the reference helper
+scans for region, province and city/municipality names only, so the caption is
+also scanned for every province, city/municipality and barangay name, and the
+ones the post shows it means are added (location_source "caption_rules"). Names
+the rules hold back stay in location_candidates with the reason.
 """
 from __future__ import annotations
 
 import csv
 import re
+import unicodedata
 from collections import defaultdict
 from pathlib import Path
 
@@ -47,6 +55,35 @@ santo niño, santo tomas, sarangani, sibulan, siocon, talisay, teresa, tigbao, t
 DAVAO_WORD = re.compile(r"davao|dabaw", re.IGNORECASE)
 BARANGAY_BEFORE = re.compile(r"\b(?:brgy|barangay)\.?\s*$", re.IGNORECASE)
 
+# Caption rules (missed_places). Abbreviations are written out the same way in captions and reference names.
+ABBREVIATIONS = {"sta": "santa", "sto": "santo", "gov": "governor", "gen": "general", "kap": "kapitan",
+                 "brgy": "barangay", "bgy": "barangay"}
+# A word after a name, or after a run of names, that makes them a road name: "roxas avenue",
+# "cabantian indangan road", "asuncion kapalong national highway".
+ROAD_WORDS = frozenset("""
+avenue avenues ave street streets st road roads rd boulevard blvd highway highways drive extension ext bridge bridges
+flyover overpass underpass
+""".split())
+# A word right after a name that makes it a feature's name: "tugbok district", "lipadas river", "magsaysay park".
+FEATURE_WORDS = frozenset("district districts river rivers creek creeks dike park plaza".split())
+# After a barangay name, also a building, housing area or town: "gov vicente duterte national high school",
+# "quezon city". After a town name these still point to the town ("davao city national high school").
+BUILDING_OR_TOWN = frozenset("""
+national high elementary school college university hospital church chapel parish gym gymnasium mall market
+terminal hotel subdivision subd village homes heights estates compound city province
+""".split())
+NOT_A_PLACE_BEFORE = frozenset({"sitio", "purok"})  # names below barangay level
+CONNECTORS = frozenset({"and", "ug", "at"})  # "sasa and panacan": places in a list are next to each other
+# Davao City's districts share their names with a barangay. A bare "toril" or "in buhangin davao city" means the
+# district, so the barangay needs "barangay" before it or "proper" after it ("talomo proper").
+DAVAO_CITY_DISTRICTS = frozenset("agdao baguio buhangin bunawan calinan marilog paquibato poblacion talomo toril "
+                                 "tugbok".split())
+# Part of the location recipe, so editing any rule makes earlier outputs stale.
+CAPTION_RULES = dict(version=1, abbreviations=ABBREVIATIONS, road_words=sorted(ROAD_WORDS),
+                     feature_words=sorted(FEATURE_WORDS), building_or_town=sorted(BUILDING_OR_TOWN),
+                     not_a_place_before=sorted(NOT_A_PLACE_BEFORE), connectors=sorted(CONNECTORS),
+                     davao_city_districts=sorted(DAVAO_CITY_DISTRICTS))
+
 
 def key(text):
     return " ".join(re.findall(r"\w+", u.normalized(text)))
@@ -54,6 +91,41 @@ def key(text):
 
 def padded(value, width):
     return value.zfill(width) if value.isdigit() else value
+
+
+def words(text) -> list[str]:
+    """Lower-case words without accents or punctuation, abbreviations written out: "Sto. Niño" -> santo, nino."""
+    plain = unicodedata.normalize("NFKD", u.normalized(text))
+    plain = "".join(char for char in plain if not unicodedata.combining(char))
+    return [ABBREVIATIONS.get(word, word) for word in re.findall(r"\w+", plain)]
+
+
+SHARED_WORDS = {tuple(words(name)) for name in SHARED_NAMES}
+
+
+def entry(record) -> str:
+    """A place as the location column writes it: "Ma-a (barangay)", "DAVAO CITY (citymun)"."""
+    return f"{record['matched_name']} ({record['level']})"
+
+
+def name_variants(name) -> set[tuple[str, ...]]:
+    """Ways a caption writes a reference name: without its notes in parentheses ("Talomo (Pob.)"), "Sr." or hyphens
+    ("Ma-a" as "ma a" or "maa")."""
+    core = re.sub(r"\([^)]*\)", " ", name)
+    variants = set()
+    for form in (core, core.replace("-", "")):
+        tokens = words(form)
+        while tokens and tokens[-1] in ("sr", "jr"):
+            tokens.pop()
+        if tokens:
+            variants.add(tuple(tokens))
+    return variants
+
+
+def other_names(name) -> set[tuple[str, ...]]:
+    """A barangay's other name in parentheses: "Alejandra Navarro (Lasang)" -> lasang, but not "(Pob.)"."""
+    return {tuple(words(note)) for note in re.findall(r"\(([^)]*)\)", name)
+            if words(note) and words(note) not in (["pob"], ["poblacion"])}
 
 
 class Gazetteer:
@@ -102,6 +174,44 @@ class Gazetteer:
                     helpers.add(alias)
         self.helper = re.compile(r"(?<!\w)(?:" + "|".join(re.escape(n).replace(r"\ ", r"[\s-]+")
                                for n in sorted(helpers, key=lambda n: (-len(n), n))) + r")(?!\w)", re.I)
+        self._index_words()
+
+    def _index_words(self):
+        """Every place by the word sequences a caption can name it with, for the caption rules."""
+        self.words_index, self.by_entry, records = defaultdict(list), defaultdict(list), {}
+        for alias, matches in self.index.items():
+            for record in matches:
+                records[record["level"], record["code"]] = record
+                self._add_words(tuple(words(alias)), record)
+        for record in records.values():
+            self.by_entry[entry(record)].append(record)
+            for variant in name_variants(record["matched_name"]):
+                self._add_words(variant, record)
+        main_names = set(self.words_index)
+        for record in records.values():
+            if record["level"] == "barangay":
+                for variant in other_names(record["matched_name"]):
+                    self._add_words(variant, record)
+        # Names that are only a barangay's other name, such as Lasang, which also names the Lasang River.
+        self.second_names = set(self.words_index) - main_names
+        self.towns = {r["citymun_code"]: r["matched_name"] for r in records.values() if r["level"] == "citymun"}
+        self.longest = max(map(len, self.words_index), default=1)
+
+    def _add_words(self, name, record):
+        if name and all((r["level"], r["code"]) != (record["level"], record["code"]) for r in self.words_index[name]):
+            self.words_index[name].append(record)
+
+    def names_in(self, tokens):
+        """(start, end, records) for each place name in the words, left to right, the longest name first."""
+        start = 0
+        while start < len(tokens):
+            for end in range(min(len(tokens), start + self.longest), start, -1):
+                if tuple(tokens[start:end]) in self.words_index:
+                    yield start, end, self.words_index[tuple(tokens[start:end])]
+                    start = end
+                    break
+            else:
+                start += 1
 
     def candidates(self, text):
         name = key(text)
@@ -124,6 +234,117 @@ class Gazetteer:
 def shared_name(mention, text):
     """A Davao name that also names a place elsewhere, unless written as "Brgy./Barangay <name>"."""
     return key(mention["text"]) in SHARED_NAMES and not BARANGAY_BEFORE.search(text[:mention["start"]])
+
+
+def missed_places(text, location, references):
+    """The places the caption names that the location doesn't list yet, as (record, caption words) in caption order,
+    and the names held back, as (caption words, reason). Provinces, cities/municipalities and barangays only; the
+    region stays as found. A name is added only when the caption shows it means that place:
+    - A barangay must lie in a city or municipality the post names, in the caption or the location. When the post
+      names none, it is added only if the post mentions Davao and no other town in the region has a barangay of that
+      name.
+    - A one-word barangay name, or one in SHARED_NAMES, needs "barangay"/"brgy" before it or another town or barangay
+      name next to it ("dumoy davao city", "sasa and panacan", "talomo proper"): many are everyday words ("ang ilang
+      residente", "malabog nga tubig").
+    - A Davao City district name ("toril", "in buhangin davao city") counts as the barangay of that name only with
+      "barangay" before it or "proper" after it.
+    - A name in a road, feature, building or housing-area name ("roxas avenue", "cabantian indangan road", "tugbok
+      district", "gov vicente duterte national high school") or after "sitio"/"purok" is not added. A barangay named
+      after a river ("Talomo River"), or written only by its other name in parentheses ("Lasang", also a river),
+      needs "barangay" before it.
+    - A province or city/municipality name in SHARED_NAMES needs the post to mention Davao and another place name next
+      to it ("sta cruz davao del sur", not "magsaysay ponce roxas ext")."""
+    tokens = words(text)
+    listed = [part.strip() for part in location.split(";") if part.strip()]
+    found = list(references.names_in(tokens))
+    # Where each town or barangay name starts and ends. A bare region name ("davao") doesn't count as a neighbor.
+    spans = {start: end for start, end, records in found if any(r["level"] != "region" for r in records)}
+    ends = set(spans.values())
+    davao = any(token.startswith(("davao", "dabaw")) for token in tokens)
+    # Like extract_row: a shared name counts when the post mentions Davao or names a Davao place that isn't shared.
+    davao_context = davao or any(len(records) == 1 and tuple(tokens[start:end]) not in SHARED_WORDS
+                                 for start, end, records in found)
+    towns = {r["citymun_code"] for name in listed for r in references.by_entry.get(name, []) if r["level"] == "citymun"}
+
+    def word_after(end):
+        """The first word after a run of place names, past "national": "cabantian indangan [road]"."""
+        while end in spans:
+            end = spans[end]
+        if end < len(tokens) and tokens[end] == "national":
+            end += 1
+        return end, tokens[end] if end < len(tokens) else ""
+
+    def next_to_place(start, end):
+        """Another town or barangay name right before or after it, or with "and"/"ug"/"at" between; or "proper"."""
+        after = end + (end < len(tokens) and tokens[end] in CONNECTORS)
+        before = start - (start > 0 and tokens[start - 1] in CONNECTORS)
+        return after in spans or before in ends or (end < len(tokens) and tokens[end] == "proper")
+
+    added, held, barangays, town_names = [], [], [], []
+    for start, end, records in found:
+        before = tokens[start - 1] if start else ""
+        after = tokens[end] if end < len(tokens) else ""
+        records = ([r for r in records if r["level"] == "barangay"] if before == "barangay"
+                   else [r for r in records if r["level"] != "barangay"] or records)
+        if not records or records[0]["level"] == "region" or any(entry(r) in listed for r in records):
+            continue
+        name = " ".join(tokens[start:end])
+        stop, road = word_after(end)
+        if road in ROAD_WORDS:
+            held.append((name, f"part of a road name: '{' '.join(tokens[start:stop + 1])}'"))
+        elif after in FEATURE_WORDS:
+            held.append((name, f"part of a name: '{name} {after}'"))
+        elif records[0]["level"] == "barangay":
+            barangays.append((start, end, name, before, after, records))
+        elif len(records) > 1:
+            held.append((name, "names more than one place"))
+        elif tuple(name.split()) in SHARED_WORDS and not (davao_context and next_to_place(start, end)):
+            held.append((name, "also a place outside Davao; needs another place name next to it"))
+        else:
+            town_names.append((start, name, records[0]))
+    towns |= {record["citymun_code"] for _, _, record in town_names if record["level"] == "citymun"}
+    for start, name, record in town_names:
+        # "carmen" is a municipality and also a barangay of Davao City; a post about Davao City may mean either.
+        also = [r for r in references.words_index[tuple(name.split())] if r["level"] == "barangay"
+                and r["citymun_code"] in towns - {record["citymun_code"]}]
+        if also:
+            held.append((name, f"also a barangay of {references.towns[also[0]['citymun_code']]}"))
+        else:
+            added.append((start, record, name))
+    for start, end, name, before, after, records in barangays:
+        prefixed = before == "barangay"
+        if before in NOT_A_PLACE_BEFORE:
+            reason = f"sitio or purok name: '{before} {name}'"
+        elif after in BUILDING_OR_TOWN:
+            reason = f"part of a name: '{name} {after}'"
+        elif tuple(name.split()) in references.second_names and not prefixed:
+            reason = "only the barangay's other name in parentheses; needs 'barangay' before it"
+        elif tokens[end - 1] == "river" and not prefixed:
+            reason = "a river name; needs 'barangay' before it"
+        elif (end - start == 1 or tuple(name.split()) in SHARED_WORDS) and not prefixed and not next_to_place(start, end):
+            reason = "one-word or shared name with no 'barangay' before it or place name next to it"
+        else:
+            in_towns = [r for r in records if r["citymun_code"] in towns]
+            if len(in_towns) == 1 or (not towns and davao and len({r["citymun_code"] for r in records}) == 1):
+                record = (in_towns or records)[0]
+                if (name in DAVAO_CITY_DISTRICTS and references.towns.get(record["citymun_code"]) == "DAVAO CITY"
+                        and not prefixed and after != "proper"):
+                    reason = "also a Davao City district; needs 'barangay' before it or 'proper' after it"
+                else:
+                    added.append((start, record, name))
+                    continue
+            else:
+                reason = ("a barangay of more than one town the post names" if in_towns else
+                          f"in {', '.join(sorted({references.towns.get(r['citymun_code'], '?') for r in records}))}, "
+                          "which the post doesn't name")
+        held.append((name, reason))
+    seen, result = set(listed), []
+    for _, record, name in sorted(added, key=lambda item: item[0]):
+        if entry(record) not in seen:
+            seen.add(entry(record))
+            result.append((record, name))
+    # A name held back in one place but added from another ("buhangin look ... buhangin davao city") isn't listed.
+    return result, [(name, reason) for name, reason in held if name not in {text for _, text in result}]
 
 
 def extract_row(row, model, references):
@@ -163,13 +384,20 @@ def extract_row(row, model, references):
             seen.add(identity)
             resolved.append({**record, "entity": mention["text"], "source": mention["source"],
                              "start": mention["start"], "end": mention["end"]})
+    # The caption rules add the places the model and the reference helper missed, mostly barangays.
+    added, held_names = missed_places(text, "; ".join(entry(r) for r in resolved), references)
+    resolved += [{**record, "entity": name, "source": "caption_rules", "start": None, "end": None}
+                 for record, name in added]
+    candidates += [{"text": name, "source": "caption_rules", "status": "held", "reason": reason}
+                   for name, reason in held_names]
     status = ("no_text" if not text.strip() else "partial" if resolved and (ambiguous or unmatched) else "matched" if resolved
               else "needs_davao_context" if held else "ambiguous" if ambiguous
               else "unmatched_entities" if mentions else "not_found")
-    source = "+".join(sorted({m["source"] for m in mentions})) or "none"
+    sources = {m["source"] for m in mentions} | ({"caption_rules"} if added else set())
+    source = "+".join(sorted(sources)) or "none"
     return dict(zip(COLUMNS, [u.dumps(entities), u.dumps(mentions), u.dumps(resolved), u.dumps(candidates),
-        "; ".join(f"{r['matched_name']} ({r['level']})" for r in resolved), source, status,
-        str(status != "matched" or source == "reference_rules").lower()]))
+        "; ".join(entry(r) for r in resolved), source, status,
+        str(status != "matched" or "model" not in sources).lower()]))
 
 
 def process_files(*, input_dir=u.INPUT, output_dir=u.OUTPUT, lookup_dir=u.LOOKUP, revision="main", device="cpu",
@@ -178,7 +406,7 @@ def process_files(*, input_dir=u.INPUT, output_dir=u.OUTPUT, lookup_dir=u.LOOKUP
     model = recognizer if recognizer is not None else u.Recognizer(u.LOC_MODEL, {"LOC", "GPE"}, revision=revision, device=device, offline=offline)
     settings = dict(model=u.LOC_MODEL, revision=revision, lookup_dir=str(Path(lookup_dir).resolve()),
                     lookup_hashes=references.hashes, aliases=ALIASES, shared_names=sorted(SHARED_NAMES),
-                    recognizer="test" if recognizer is not None else "xlmr")
+                    caption_rules=CAPTION_RULES, recognizer="test" if recognizer is not None else "xlmr")
     return u.process("locations", COLUMNS, lambda row: extract_row(row, model, references), model, settings,
                      input_dir=input_dir, output_dir=output_dir, overwrite=overwrite, files=files,
                      keep=lambda row: bool(row["location"].strip()))
